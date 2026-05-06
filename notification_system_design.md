@@ -530,3 +530,387 @@ X-User-ID: <user_id>
 4. **Idempotency:** Mark read operation should be idempotent
 5. **Soft Delete:** Consider soft delete for notifications (keep audit trail)
 6. **Notification Retention:** Implement policy to archive/delete old notifications (e.g., after 90 days)
+
+---
+
+# Stage 2: Database Design & Implementation
+
+## Database Choice: PostgreSQL
+
+### Why PostgreSQL?
+
+| Criteria             | PostgreSQL                    | MongoDB                        |
+| -------------------- | ----------------------------- | ------------------------------ |
+| **Data Structure**   | Highly structured, relational | Semi-structured, flexible      |
+| **ACID Compliance**  | Full ACID support             | Limited (single document)      |
+| **Scalability**      | Vertical scaling (excellent)  | Horizontal scaling (excellent) |
+| **Query Complexity** | Complex JOINs, aggregations   | Basic queries, map-reduce      |
+| **Indexing**         | Excellent (B-tree, GiST, GIN) | Good (basic indexing)          |
+| **Use Case**         | Our notifications system      | Document-heavy systems         |
+
+**Decision:** PostgreSQL is ideal because:
+
+- Notifications require structured data with multiple related tables
+- Complex filtering and pagination queries
+- Strong consistency (ACID) ensures no data loss
+- Excellent full-text search for searching notifications
+- Superior indexing for fast reads at scale
+
+---
+
+## Database Schema
+
+### Table 1: Users
+
+```sql
+CREATE TABLE users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_name VARCHAR(255) NOT NULL UNIQUE,
+  email VARCHAR(255) NOT NULL UNIQUE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_email (email),
+  INDEX idx_user_name (user_name)
+);
+```
+
+### Table 2: Notifications
+
+```sql
+CREATE TABLE notifications (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title VARCHAR(100) NOT NULL,
+  message TEXT NOT NULL,
+  type VARCHAR(50) NOT NULL CHECK (type IN ('placement', 'event', 'result', 'announcement')),
+  status VARCHAR(20) NOT NULL DEFAULT 'unread' CHECK (status IN ('unread', 'read')),
+  priority VARCHAR(20) NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high')),
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  read_at TIMESTAMP NULL,
+  related_entity_id VARCHAR(255),
+  related_entity_type VARCHAR(50),
+  is_deleted BOOLEAN DEFAULT FALSE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  INDEX idx_user_id_created (user_id, created_at DESC),
+  INDEX idx_user_id_status (user_id, status),
+  INDEX idx_created_at (created_at DESC),
+  INDEX idx_type (type),
+  INDEX idx_priority (priority)
+);
+```
+
+### Table 3: Notification Metadata
+
+```sql
+CREATE TABLE notification_metadata (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  notification_id UUID NOT NULL UNIQUE REFERENCES notifications(id) ON DELETE CASCADE,
+  metadata JSONB,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_notification_id (notification_id),
+  INDEX idx_metadata (metadata)
+);
+```
+
+---
+
+## Scaling Challenges & Solutions
+
+### Challenge 1: Query Performance Degradation with Large Data Volume
+
+**Problem:** As notifications table grows (millions of records), queries slow down
+
+- Unindexed scans become expensive
+- Pagination queries take longer
+
+**Solution:**
+
+1. **Strategic Indexing:**
+   - Composite index on `(user_id, created_at DESC)` for pagination
+   - Index on `(user_id, status)` for filtering by read status
+   - Index on `(created_at DESC)` for time-based queries
+
+2. **Query Optimization:**
+
+   ```sql
+   CREATE INDEX idx_notifications_pagination ON notifications(user_id, created_at DESC) WHERE is_deleted = FALSE;
+   ```
+
+3. **Pagination Strategy:**
+   - Use cursor-based pagination instead of offset/limit
+   - Cursor = timestamp + ID (unique, sortable)
+
+### Challenge 2: Storage Space Explosion
+
+**Problem:** Database size grows rapidly with metadata and read status tracking
+
+**Solution:**
+
+1. **Archival Strategy:**
+
+   ```sql
+   CREATE TABLE notifications_archive (
+     LIKE notifications INCLUDING ALL
+   );
+
+   -- Archive old notifications (older than 90 days)
+   INSERT INTO notifications_archive
+   SELECT * FROM notifications
+   WHERE created_at < NOW() - INTERVAL '90 days' AND is_deleted = TRUE;
+
+   DELETE FROM notifications WHERE created_at < NOW() - INTERVAL '90 days' AND is_deleted = TRUE;
+   ```
+
+2. **Partitioning by Time:**
+   ```sql
+   CREATE TABLE notifications (
+     ...
+   ) PARTITION BY RANGE (created_at) (
+     PARTITION jan2026 VALUES FROM ('2026-01-01') TO ('2026-02-01'),
+     PARTITION feb2026 VALUES FROM ('2026-02-01') TO ('2026-03-01')
+   );
+   ```
+
+### Challenge 3: Write Throughput Bottleneck
+
+**Problem:** High concurrent writes from notification creation service
+
+**Solution:**
+
+1. **Connection Pooling:**
+   - Use PgBouncer with min 20, max 100 connections
+   - Reduce connection overhead
+
+2. **Batch Inserts:**
+
+   ```sql
+   INSERT INTO notifications (user_id, title, message, type, priority)
+   VALUES
+     (uuid1, 'Title1', 'Message1', 'placement', 'high'),
+     (uuid2, 'Title2', 'Message2', 'event', 'medium'),
+     ...
+   ON CONFLICT DO NOTHING;
+   ```
+
+3. **Async Processing:**
+   - Use message queue (Redis, RabbitMQ) for notification creation
+   - Background worker writes to database
+
+### Challenge 4: Read Performance Under Load
+
+**Problem:** Fetching notifications for many users simultaneously
+
+**Solution:**
+
+1. **Caching Layer:**
+   - Redis cache for unread count per user
+   - Cache notification list for 5-10 minutes
+   - Invalidate on write
+
+2. **Query Optimization:**
+   ```sql
+   -- Fast unread count
+   SELECT COUNT(*) FROM notifications
+   WHERE user_id = $1 AND status = 'unread' AND is_deleted = FALSE;
+   ```
+
+---
+
+## SQL Queries for REST APIs
+
+### Query 1: Fetch User Notifications (GET /api/notifications)
+
+```sql
+SELECT
+  id, title, message, type, status, priority,
+  created_at, read_at, related_entity_id, related_entity_type
+FROM notifications
+WHERE
+  user_id = $1
+  AND is_deleted = FALSE
+  AND ($2::VARCHAR IS NULL OR type = $2)
+  AND ($3::VARCHAR IS NULL OR status = $3)
+ORDER BY created_at DESC
+LIMIT $4 OFFSET $5;
+```
+
+**Parameters:**
+
+- `$1`: user_id
+- `$2`: type (placement, event, result, or NULL for all)
+- `$3`: status (unread, read, or NULL for all)
+- `$4`: LIMIT (20)
+- `$5`: OFFSET ((page-1) \* limit)
+
+### Query 2: Get Unread Count (GET /api/notifications/count)
+
+```sql
+SELECT
+  COUNT(*) as unread_count,
+  (SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND is_deleted = FALSE) as total_count
+FROM notifications
+WHERE user_id = $1 AND status = 'unread' AND is_deleted = FALSE;
+```
+
+### Query 3: Mark as Read (PUT /api/notifications/{id}/read)
+
+```sql
+UPDATE notifications
+SET status = 'read', read_at = CURRENT_TIMESTAMP
+WHERE id = $1 AND user_id = $2 AND is_deleted = FALSE
+RETURNING id, status, read_at;
+```
+
+### Query 4: Mark All as Read (PUT /api/notifications/read-all)
+
+```sql
+UPDATE notifications
+SET status = 'read', read_at = CURRENT_TIMESTAMP
+WHERE user_id = $1 AND status = 'unread' AND is_deleted = FALSE
+RETURNING id;
+```
+
+### Query 5: Delete Notification (DELETE /api/notifications/{id})
+
+```sql
+UPDATE notifications
+SET is_deleted = TRUE
+WHERE id = $1 AND user_id = $2
+RETURNING id;
+```
+
+### Query 6: Create Notification (POST /api/notifications)
+
+```sql
+INSERT INTO notifications
+(user_id, title, message, type, priority, related_entity_id, related_entity_type)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, created_at;
+
+-- If metadata exists
+INSERT INTO notification_metadata (notification_id, metadata)
+VALUES ($8, $9::JSONB);
+```
+
+### Query 7: Get Notifications by Type with Aggregation
+
+```sql
+SELECT
+  type,
+  COUNT(*) as total,
+  SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END) as unread_count,
+  SUM(CASE WHEN priority = 'high' THEN 1 ELSE 0 END) as high_priority
+FROM notifications
+WHERE user_id = $1 AND is_deleted = FALSE
+GROUP BY type
+ORDER BY total DESC;
+```
+
+### Query 8: Find High Priority Unread Notifications
+
+```sql
+SELECT
+  id, title, message, type, priority, created_at
+FROM notifications
+WHERE
+  user_id = $1
+  AND status = 'unread'
+  AND priority = 'high'
+  AND is_deleted = FALSE
+ORDER BY created_at DESC
+LIMIT 10;
+```
+
+### Query 9: Search Notifications by Keyword
+
+```sql
+SELECT
+  id, title, message, type, status, created_at
+FROM notifications
+WHERE
+  user_id = $1
+  AND is_deleted = FALSE
+  AND (title ILIKE '%' || $2 || '%' OR message ILIKE '%' || $2 || '%')
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+### Query 10: Cleanup Soft Deleted Notifications
+
+```sql
+-- Permanently delete after 30 days
+DELETE FROM notifications
+WHERE is_deleted = TRUE AND updated_at < NOW() - INTERVAL '30 days';
+
+-- Or move to archive
+INSERT INTO notifications_archive
+SELECT * FROM notifications
+WHERE is_deleted = TRUE AND updated_at < NOW() - INTERVAL '30 days';
+
+DELETE FROM notifications
+WHERE is_deleted = TRUE AND updated_at < NOW() - INTERVAL '30 days';
+```
+
+---
+
+## Performance Optimization Strategies
+
+### 1. Index Strategy
+
+```sql
+-- Check unused indexes
+SELECT * FROM pg_stat_user_indexes WHERE idx_scan = 0;
+
+-- Analyze query plans
+EXPLAIN ANALYZE SELECT * FROM notifications WHERE user_id = $1 LIMIT 20;
+```
+
+### 2. Connection Pooling Configuration
+
+```
+pool_mode = transaction
+min_pool_size = 20
+max_client_conn = 500
+default_pool_size = 100
+```
+
+### 3. Vacuum and Analyze
+
+```sql
+-- Regular maintenance
+VACUUM ANALYZE notifications;
+
+-- Auto-vacuum settings
+ALTER TABLE notifications SET (autovacuum_vacuum_scale_factor = 0.01);
+```
+
+### 4. Monitoring Queries
+
+```sql
+-- Find slow queries
+SELECT query, mean_exec_time, calls FROM pg_stat_statements
+ORDER BY mean_exec_time DESC LIMIT 10;
+
+-- Check table size
+SELECT pg_size_pretty(pg_total_relation_size('notifications'));
+
+-- Check index effectiveness
+SELECT schemaname, tablename, indexname, idx_scan
+FROM pg_stat_user_indexes
+ORDER BY idx_scan DESC;
+```
+
+---
+
+## Backup & Disaster Recovery
+
+```bash
+# Full backup
+pg_dump -U postgres -h localhost notifications_db > backup_$(date +%Y%m%d).sql
+
+# Restore from backup
+psql -U postgres -h localhost notifications_db < backup_20260506.sql
+
+# Incremental backups with WAL
+pg_basebackup -D /var/lib/postgresql/wal_backup -Fp -Pv
+```
